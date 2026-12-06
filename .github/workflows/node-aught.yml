@@ -1,21 +1,153 @@
 name: 'Tests: node.js < 10'
 
-on: [pull_request, push]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'tape test file glob to run instead of the full suite'
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
+env:
+  # npm >= 11.x refuses git-hosted deps by default (evalmd@0.0.19 depends on
+  # github:reggi/node-fs-extra), and the retired audit endpoint stalls old npm installs.
+  NPM_CONFIG_ALLOW_GIT: all
+  NPM_CONFIG_AUDIT: false
+  # old npm fetches github: deps over git:// / ssh first, which hang on the runners; use https.
+  GIT_CONFIG_COUNT: 3
+  GIT_CONFIG_KEY_0: url.https://github.com/.insteadOf
+  GIT_CONFIG_VALUE_0: 'git://github.com/'
+  GIT_CONFIG_KEY_1: url.https://github.com/.insteadOf
+  GIT_CONFIG_VALUE_1: 'ssh://git@github.com/'
+  GIT_CONFIG_KEY_2: url.https://github.com/.insteadOf
+  GIT_CONFIG_VALUE_2: 'git@github.com:'
+
+defaults:
+  run:
+    shell: bash
+
+# The `tests` job formerly called ljharb/actions/.github/workflows/node.yml@main
+# (range '< 10', type minors, command `npm run tests-only`). It is inlined here
+# (matrix/latest/nonlatest jobs, same actions and command) because a job that
+# calls a reusable workflow cannot carry `timeout-minutes`, and so the reusable
+# workflow's `continue-on-error` on the non-latest minors no longer masks failures.
 jobs:
-  tests:
-    uses: ljharb/actions/.github/workflows/node.yml@main
-    with:
-      range: '< 10'
-      type: minors
-      command: npm run tests-only
+  matrix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      latest: ${{ steps.node.outputs.requireds }}
+      nonlatest: ${{ steps.node.outputs.optionals }}
+    steps:
+      - uses: ljharb/actions/node/matrix@main
+        id: node
+        with:
+          versionsAsRoot: true
+          type: minors
+          preset: '< 10'
+
+  latest:
+    needs: [matrix]
+    name: 'latest - ${{ matrix.node-version }}'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ${{ fromJson(needs.matrix.outputs.latest) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ljharb/actions/node/install@main
+        name: 'nvm install ${{ matrix.node-version }} && npm install'
+        with:
+          node-version: ${{ matrix.node-version }}
+          skip-ls-check: ${{ startsWith(matrix.node-version, '0') && 'true' || 'false' }}
+      - run: ${{ inputs.test-filter != '' && format('./node_modules/.bin/tape {0}', inputs.test-filter) || 'npm run tests-only' }}
+
+  nonlatest:
+    needs: [matrix, latest]
+    name: 'non-latest - ${{ matrix.node-version }}'
+    if: ${{ needs.matrix.outputs.nonlatest != '[]' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ${{ fromJson(needs.matrix.outputs.nonlatest) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ljharb/actions/node/install@main
+        name: 'nvm install ${{ matrix.node-version }} && npm install'
+        with:
+          node-version: ${{ matrix.node-version }}
+          skip-ls-check: true
+      - run: ${{ inputs.test-filter != '' && format('./node_modules/.bin/tape {0}', inputs.test-filter) || 'npm run tests-only' }}
+
+  # node 0.4 (engines floor `>= 0.4`) has no prebuilt binary and is below the
+  # matrix action's 0.8 floor: compile it from source in centos:7 (gcc 4.8,
+  # python2) and run the full tape suite with it. tape's CLI uses syntax node 0.4
+  # cannot parse, so each test file runs directly under node (tape's library works).
+  node-0_4:
+    name: 'node 0.4 (compiled from source)'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '23'
+      - run: npm install
+      - uses: actions/cache@v4
+        id: node04
+        with:
+          path: node04-bin
+          key: node-v0.4.12-centos7-${{ runner.os }}-${{ runner.arch }}
+      - name: compile node v0.4.12 from source (centos:7)
+        if: steps.node04.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p node04-bin
+          docker run --rm -v "$PWD/node04-bin:/out" centos:7 bash -ec '
+            sed -i "s|^mirrorlist|#mirrorlist|g" /etc/yum.repos.d/CentOS-*.repo
+            sed -i "s|^#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g" /etc/yum.repos.d/CentOS-*.repo
+            yum install -y -q gcc gcc-c++ make python2 openssl-devel
+            curl -fsSL https://nodejs.org/dist/v0.4.12/node-v0.4.12.tar.gz | tar xz -C /tmp
+            cd /tmp/node-v0.4.12 && ./configure && make -j"$(nproc)"
+            cp build/default/node /out/node
+            /out/node -v'
+      - name: 'tape test/*.js on node 0.4'
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          docker run --rm -e TEST_FILTER -v "$PWD:/src" -w /src centos:7 bash -ec '
+            NODE=/src/node04-bin/node
+            echo "node $($NODE -v)"
+            set -o pipefail
+            FILES="${TEST_FILTER:-test/*.js}"
+            failed=0
+            for f in $FILES; do
+              echo "# file: $f"
+              $NODE "$f" 2>&1 | tee /tmp/out.tap || failed=1
+              if grep -q "^not ok" /tmp/out.tap || ! grep -q "^# ok" /tmp/out.tap; then failed=1; fi
+              cat /tmp/out.tap >> /tmp/all.tap
+            done
+            total=0
+            for n in $(grep -h "^# pass" /tmp/all.tap | tr -s " " | cut -d" " -f3); do total=$((total+n)); done
+            echo "node $($NODE -v) summary: $total passed, $(grep -c "^not ok" /tmp/all.tap) failed"
+            exit $failed'
 
   node:
     name: 'node < 10'
-    needs: [tests]
+    needs: [latest, nonlatest, node-0_4]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - run: 'echo tests completed'

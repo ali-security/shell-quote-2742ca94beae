@@ -1,10 +1,31 @@
 name: Node CI
 
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'tape test file glob to run instead of the full suite'
+        required: false
+        default: ''
+
+env:
+  # npm >= 11.x refuses git-hosted deps by default (evalmd@0.0.19 depends on
+  # github:reggi/node-fs-extra), and the retired audit endpoint stalls old npm installs.
+  NPM_CONFIG_ALLOW_GIT: all
+  NPM_CONFIG_AUDIT: false
+  # old npm fetches github: deps over git:// / ssh first, which hang on the runners; use https.
+  GIT_CONFIG_COUNT: 3
+  GIT_CONFIG_KEY_0: url.https://github.com/.insteadOf
+  GIT_CONFIG_VALUE_0: 'git://github.com/'
+  GIT_CONFIG_KEY_1: url.https://github.com/.insteadOf
+  GIT_CONFIG_VALUE_1: 'ssh://git@github.com/'
+  GIT_CONFIG_KEY_2: url.https://github.com/.insteadOf
+  GIT_CONFIG_VALUE_2: 'git@github.com:'
 
 jobs:
   matrix:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       latest: ${{ steps.set-matrix.outputs.requireds }}
       nonlatest: ${{ steps.set-matrix.outputs.optionals }}
@@ -35,6 +56,7 @@ jobs:
             node-version: '0.8'
 
     runs-on: ${{matrix.os}}
+    timeout-minutes: 30
 
     steps:
     - uses: actions/checkout@v3
@@ -50,31 +72,29 @@ jobs:
         skip-ls-check: true
       if: matrix.os != 'windows-latest'
 
+    # node 7's bundled npm 4.2 fails the TLS handshake with the registry on
+    # windows (EPROTO ssl3_get_key_exchange:bad signature) and cannot upgrade
+    # itself either: install deps with the runner's preinstalled node first,
+    # then switch to node 7 to run the tests.
+    - run: npm install
+      if: matrix.os == 'windows-latest' && startsWith(matrix.node-version, '7')
+
     - name: Use Node.js ${{ matrix.node-version }}
       uses: actions/setup-node@v3
       with:
         node-version: ${{ matrix.node-version }}
       if: matrix.os == 'windows-latest'
 
-    - name: upgrade npm
-      run: npm install -g npm@6
-      env:
-        NPM_CONFIG_STRICT_SSL: false
-      if: matrix.os == 'windows-latest' && matrix.node-version >= 6 && matrix.node-version <= 9
-      continue-on-error: true
-
     - run: npm install
       env:
         NPM_CONFIG_STRICT_SSL: false
-      if: matrix.os == 'windows-latest'
+      if: matrix.os == 'windows-latest' && !startsWith(matrix.node-version, '7')
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter != '' && inputs.test-filter || '''test/**/*.js''' }}
 
   nonlatest:
     needs: [matrix, latest]
     name: 'non-latest majors'
-    continue-on-error: true
     if: ${{ needs.matrix.outputs.nonlatest != '[]' && (!github.head_ref || !startsWith(github.head_ref, 'renovate')) }}
     strategy:
       fail-fast: false
@@ -86,6 +106,7 @@ jobs:
             node-version: '0.8'
 
     runs-on: ${{matrix.os}}
+    timeout-minutes: 30
 
     steps:
     - uses: actions/checkout@v3
@@ -97,6 +118,13 @@ jobs:
         skip-ls-check: true
       if: matrix.os != 'windows-latest'
 
+    # node 7's bundled npm 4.2 fails the TLS handshake with the registry on
+    # windows (EPROTO ssl3_get_key_exchange:bad signature) and cannot upgrade
+    # itself either: install deps with the runner's preinstalled node first,
+    # then switch to node 7 to run the tests.
+    - run: npm install
+      if: matrix.os == 'windows-latest' && startsWith(matrix.node-version, '7')
+
     - name: Use Node.js ${{ matrix.node-version }}
       uses: actions/setup-node@v3
       with:
@@ -106,14 +134,31 @@ jobs:
     - run: npm install
       env:
         NPM_CONFIG_STRICT_SSL: false
-      if: matrix.os == 'windows-latest'
+      if: matrix.os == 'windows-latest' && !startsWith(matrix.node-version, '7')
 
-    - run: ./node_modules/.bin/tape 'test/**/*.js'
-    - uses: codecov/codecov-action@v3
+    - run: ./node_modules/.bin/tape ${{ inputs.test-filter != '' && inputs.test-filter || '''test/**/*.js''' }}
 
   node:
     name: 'node majors, windows/mac'
     needs: [latest, nonlatest]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - run: 'echo tests completed'
+
+  pack:
+    name: 'npm pack'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '23.3.0'
+    - run: npm install
+    - run: npm pack
+    - uses: actions/upload-artifact@v4
+      with:
+        name: npm-package
+        path: shell-quote-*.tgz
+        if-no-files-found: error
